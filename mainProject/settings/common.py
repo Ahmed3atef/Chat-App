@@ -150,7 +150,15 @@ LOGIN_REDIRECT_URL = "/"
 # ACCOUNT_AUTHENTICATION_METHOD / ACCOUNT_USERNAME_REQUIRED are deprecated).
 ACCOUNT_LOGIN_METHODS = {'email'}
 ACCOUNT_SIGNUP_FIELDS = ['email*', 'username*', 'password1*', 'password2*']
-# Sending email must never turn a signup/login into a 500 (see core.adapters).
+# Accounts must confirm their email address before they can log in, so
+# addresses people don't own (e.g. gg@gg.com) never get a working account.
+# Needs working SMTP (EMAIL_HOST, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD).
+ACCOUNT_EMAIL_VERIFICATION = os.environ.get('ACCOUNT_EMAIL_VERIFICATION', 'mandatory')
+ACCOUNT_UNIQUE_EMAIL = True
+ACCOUNT_CONFIRM_EMAIL_ON_GET = True
+ACCOUNT_LOGIN_ON_EMAIL_CONFIRMATION = True
+# Also rejects email domains that can't receive mail, and keeps email
+# problems from turning a signup/login into a 500 (see core.adapters).
 ACCOUNT_ADAPTER = 'core.adapters.AccountAdapter'
 
 # Chat file uploads

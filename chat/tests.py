@@ -13,6 +13,14 @@ from mainProject.asgi import application
 User = get_user_model()
 
 
+@pytest.fixture(autouse=True)
+def clear_cache():
+    # Tests use a real Redis; allauth's rate limits live in the cache and
+    # would otherwise carry over between tests and runs.
+    from django.core.cache import cache
+    cache.clear()
+
+
 @pytest.fixture
 def alice(db):
     return User.objects.create_user('alice', 'alice@example.com', 'pass-12345!')
@@ -41,17 +49,19 @@ def test_home_creates_public_chat(client, alice):
 
 
 def test_login_with_email_works(client, alice):
+    from allauth.account.models import EmailAddress
+    EmailAddress.objects.create(user=alice, email=alice.email, primary=True, verified=True)
     resp = client.post(reverse('account_login'), {'login': 'alice@example.com', 'password': 'pass-12345!'})
     assert resp.status_code == 302
     assert client.get(reverse('home')).status_code == 200
 
 
-def test_signup_survives_broken_email(client, settings, monkeypatch, db):
+def test_signup_survives_broken_email(client, settings, monkeypatch, db, dns):
     def boom(*args, **kwargs):
         raise ConnectionRefusedError('smtp down')
     monkeypatch.setattr('django.core.mail.message.EmailMessage.send', boom)
     resp = client.post(reverse('account_signup'), {
-        'email': 'new@example.com', 'username': 'newbie',
+        'email': 'new@gmail.com', 'username': 'newbie',
         'password1': 'A-strong-pass-77', 'password2': 'A-strong-pass-77'})
     assert resp.status_code == 302
     assert User.objects.filter(username='newbie').exists()
@@ -267,3 +277,78 @@ def test_edit_and_delete_reach_other_tabs(client, alice, bob):
     assert f'id="message-{msg.id}"' in edited and 'hello, edited' in edited and 'hx-swap-oob="outerHTML"' in edited
     assert '/edit/' not in edited and '/delete/' not in edited  # bob is not the author
     assert deleted == f'<li id="message-{msg.id}" hx-swap-oob="delete"></li>'
+
+
+# ---------- Signup: email must be real and confirmed, password strong ----------
+
+@pytest.fixture
+def dns(monkeypatch):
+    """Fake DNS: domains listed in `bad` can't receive mail, others can."""
+    bad = {'nope-not-a-domain.example', 'example.com'}
+    monkeypatch.setattr('core.email_validation.domain_accepts_mail', lambda d: d not in bad)
+    return bad
+
+
+def signup(client, email, password='A-strong-pass-77', username='newbie'):
+    return client.post(reverse('account_signup'), {
+        'email': email, 'username': username, 'password1': password, 'password2': password})
+
+
+INVALID_PASSWORDS = {
+    'too short': 'Ab1!x',
+    'too common': 'password',
+    'only numbers': '84736251908',
+    'same as username': 'weakuser1',
+    'empty': '',
+}
+
+
+@pytest.mark.parametrize('reason', INVALID_PASSWORDS)
+def test_signup_form_never_saves_invalid_password(client, db, dns, reason):
+    resp = signup(client, 'weak@gmail.com', password=INVALID_PASSWORDS[reason], username='weakuser1')
+    assert resp.status_code == 200, reason  # form shown again with an error
+    assert not User.objects.filter(username='weakuser1').exists(), reason
+
+
+def test_signup_form_never_saves_mismatched_passwords(client, db, dns):
+    resp = client.post(reverse('account_signup'), {
+        'email': 'mm@gmail.com', 'username': 'mismatch',
+        'password1': 'A-strong-pass-77', 'password2': 'A-strong-pass-78'})
+    assert resp.status_code == 200 and not User.objects.filter(username='mismatch').exists()
+
+
+@pytest.mark.parametrize('reason', INVALID_PASSWORDS)
+def test_api_signup_never_saves_invalid_password(client, db, dns, reason):
+    resp = client.post('/auth/users/', {'username': 'weakuser1', 'email': 'weak@gmail.com',
+                                        'password': INVALID_PASSWORDS[reason]})
+    assert resp.status_code == 400, reason
+    assert not User.objects.filter(username='weakuser1').exists(), reason
+
+
+def test_signup_rejects_domain_without_mail(client, db, dns):
+    for email in ('x@nope-not-a-domain.example', 'x@example.com'):
+        resp = signup(client, email)
+        assert resp.status_code == 200, email
+        assert not User.objects.filter(email=email).exists()
+
+
+def test_unverified_account_cannot_log_in_until_confirmed(client, db, dns, mailoutbox):
+    resp = signup(client, 'gg@gg.com')
+    assert resp.status_code == 302 and 'confirm-email' in resp.url
+    assert client.get(reverse('home')).status_code == 302  # not logged in
+
+    resp = client.post(reverse('account_login'), {'login': 'gg@gg.com', 'password': 'A-strong-pass-77'})
+    assert 'confirm-email' in resp.url  # login refused until the email is confirmed
+
+    link = next(line for msg in mailoutbox for line in msg.body.splitlines() if '/confirm-email/' in line)
+    client.get(link[link.index('/accounts/'):].strip())
+    assert client.get(reverse('home')).status_code == 200  # confirmed and logged in
+
+
+def test_api_signup_works_and_checks_email(client, db, dns):
+    url = '/auth/users/'
+    bad = client.post(url, {'username': 'api1', 'email': 'a@example.com', 'password': 'A-strong-pass-77'})
+    assert bad.status_code == 400 and 'email' in bad.json()
+    ok = client.post(url, {'username': 'api2', 'email': 'API2@Gmail.com', 'password': 'A-strong-pass-77'})
+    assert ok.status_code == 201, ok.content
+    assert User.objects.get(username='api2').email == 'api2@gmail.com'

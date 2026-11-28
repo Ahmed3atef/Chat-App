@@ -19,6 +19,12 @@ class ProfileForm(ModelForm):
 class EmailForm(ModelForm):
     email = forms.EmailField(required=True)
 
+    def clean_email(self):
+        from core.email_validation import validate_deliverable_email
+        email = self.cleaned_data['email'].strip().lower()
+        validate_deliverable_email(email)
+        return email
+
     class Meta:
         model = User
         fields = ['email']
