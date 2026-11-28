@@ -11,24 +11,48 @@ set -u
 MIGRATE_WAIT="${MIGRATE_WAIT:-90}"
 RETRY_EVERY=5
 
+start_local_redis() {
+    echo "redis: starting local redis-server"
+    # Cache + channel layer only: no persistence needed, memory capped so
+    # it fits next to the app in a 512 MB instance; old keys get evicted.
+    redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no \
+        --maxmemory "${REDIS_MAXMEMORY:-48mb}" --maxmemory-policy allkeys-lru \
+        --daemonize yes --logfile /tmp/redis.log
+    i=0
+    until redis-cli -h 127.0.0.1 ping >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 50 ]; then echo "redis: did not start" >&2; cat /tmp/redis.log >&2; exit 1; fi
+        sleep 0.1
+    done
+    echo "redis: ready"
+}
+
 case "${REDIS_URL:-}" in
     ""|redis://127.0.0.1*|redis://localhost*)
-        echo "redis: starting local redis-server"
-        # Cache + channel layer only: no persistence needed, memory capped so
-        # it fits next to the app in a 512 MB instance; old keys get evicted.
-        redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no \
-            --maxmemory "${REDIS_MAXMEMORY:-48mb}" --maxmemory-policy allkeys-lru \
-            --daemonize yes --logfile /tmp/redis.log
-        i=0
-        until redis-cli -h 127.0.0.1 ping >/dev/null 2>&1; do
-            i=$((i + 1))
-            if [ "$i" -ge 50 ]; then echo "redis: did not start" >&2; cat /tmp/redis.log >&2; exit 1; fi
-            sleep 0.1
-        done
-        echo "redis: ready"
+        start_local_redis
         ;;
     *)
-        echo "redis: using external REDIS_URL"
+        # An external Redis that doesn't answer (e.g. a free database that the
+        # provider deleted) would keep the whole app on the "waking up" page.
+        # Fall back to the built-in Redis and say so loudly in the logs.
+        if python - <<'PY'
+import os, re, sys
+import redis
+url = os.environ["REDIS_URL"]
+m = re.search(r"rediss?://\S+", url)
+try:
+    redis.from_url(m.group(0) if m else url, socket_connect_timeout=5, socket_timeout=5).ping()
+except Exception as exc:
+    print(f"redis: external REDIS_URL is not reachable: {exc!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+        then
+            echo "redis: using external REDIS_URL"
+        else
+            echo "redis: WARNING falling back to the built-in Redis. Remove or fix the REDIS_URL environment variable." >&2
+            unset REDIS_URL
+            start_local_redis
+        fi
         ;;
 esac
 

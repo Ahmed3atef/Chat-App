@@ -169,7 +169,8 @@ LOGGING = {
         'django': {
             'handlers': ['console'],
             'level': 'INFO',
-            'propagate': True,
+            # daphne also logs to the root logger: don't print everything twice.
+            'propagate': False,
         },
         'chat': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
         'core': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
