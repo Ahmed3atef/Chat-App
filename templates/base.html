@@ -101,7 +101,8 @@
         .graylight-dot{ @apply rounded-full bg-gray-300 p-1.5}
     </style>
 </head>
-<body class="{% block class %}{% endblock %}">
+{# htmx requests (edit/delete message, ...) carry the CSRF token #}
+<body class="{% block class %}{% endblock %}" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
 	
     {% include "includes/messages.html" %}
 

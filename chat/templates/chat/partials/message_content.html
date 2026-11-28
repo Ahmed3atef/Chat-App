@@ -1,9 +1,15 @@
 {% if message.body %}
     <span>{{ message.body }}</span>
+    {% if message.edited %}<span class="text-xs text-gray-500 ml-1" title="Edited {{ message.edited|date:'DATETIME_FORMAT' }}">(edited)</span>{% endif %}
 {% elif message.file %}
     {% if message.is_image %}
-        <img class="max-w-72 min-w-8" src="{{ message.file.url }}" />
+        {# GIFs are delivered as GIFs, so they animate. Re-scroll once loaded: images arrive after the text. #}
+        <a href="{{ message.file.url }}" target="_blank" rel="noopener" title="Open full size">
+            <img class="max-w-72 min-w-8 rounded-md" src="{{ message.file.url }}" alt="{{ message.filename }}"
+                 onload="window.scrollToBottom && window.scrollToBottom()" />
+        </a>
     {% else %}
-        &#x1F4CE; <a class="cursor-pointer italic hover:underline" href="{{ message.file.url }}" download>{{ message.filename }}</a>
+        {# "download" is ignored for other domains (Cloudinary), so open it in a new tab. #}
+        &#x1F4CE; <a class="cursor-pointer italic hover:underline" href="{{ message.file.url }}" target="_blank" rel="noopener">{{ message.filename }}</a>
     {% endif %}
-{% endif %}
+{% endif %}

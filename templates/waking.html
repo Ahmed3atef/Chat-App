@@ -71,7 +71,24 @@
             }
         }
 
+        // Guard against a reload loop: /readyz/ can say "ready" while the page
+        // itself still fails (e.g. a broken deploy). Stop after a few tries.
+        var RELOADS_KEY = 'waking-reloads';
+        var recent = JSON.parse(sessionStorage.getItem(RELOADS_KEY) || '[]')
+            .filter(function (t) { return Date.now() - t < 60000; });
+
+        function stuck() {
+            clearInterval(timer);
+            document.getElementById('title').textContent = 'Something went wrong';
+            statusEl.textContent = 'The server is up but this page keeps failing. Please try again in a few minutes.';
+            retry.hidden = false;
+            retry.onclick = function () { sessionStorage.removeItem(RELOADS_KEY); window.location.replace(window.location.href); };
+        }
+
         function ready() {
+            if (recent.length >= 3) { stuck(); return; }
+            recent.push(Date.now());
+            sessionStorage.setItem(RELOADS_KEY, JSON.stringify(recent));
             clearInterval(timer);
             document.getElementById('card').className += ' done';
             document.getElementById('title').textContent = 'Ready!';

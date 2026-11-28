@@ -180,3 +180,90 @@ def test_online_status_is_rendered_per_user(client, alice, bob, mallory):
     a_html, m_html = async_to_sync(scenario)()
     assert private.group_name in a_html       # alice sees her private chat
     assert private.group_name not in m_html   # mallory must not
+
+
+# ---------- Cloudinary attachments (upload mocked) ----------
+
+@pytest.fixture
+def fake_cloudinary(monkeypatch):
+    import cloudinary
+    cloudinary.config(cloud_name='demo', api_key='k', api_secret='s', secure=True)
+    calls = []
+
+    def upload(file, **options):
+        calls.append(options)
+        base = f"{options['folder']}/{file.name.rsplit('.', 1)[0]}_abc123"
+        if options['resource_type'] == 'image':
+            return {'public_id': base, 'format': file.name.rsplit('.', 1)[1].lower()}
+        return {'public_id': f"{base}.{file.name.rsplit('.', 1)[1]}"}
+
+    monkeypatch.setattr('cloudinary.uploader.upload', upload)
+    return calls
+
+
+def test_gif_is_stored_and_served_as_gif(fake_cloudinary):
+    from django.core.files.base import ContentFile
+    from chat.storage import ChatAttachmentCloudinaryStorage, is_image_name
+    storage = ChatAttachmentCloudinaryStorage()
+    name = storage.save('files/party.gif', ContentFile(b'GIF89a...', name='party.gif'))
+    assert fake_cloudinary[-1]['resource_type'] == 'image'
+    assert name == 'media/files/party_abc123.gif'
+    assert storage.url(name) == 'https://res.cloudinary.com/demo/image/upload/v1/media/files/party_abc123.gif'
+    assert is_image_name(name)
+
+
+def test_other_files_are_raw_and_legacy_images_still_work(fake_cloudinary):
+    from django.core.files.base import ContentFile
+    from chat.storage import ChatAttachmentCloudinaryStorage, is_image_name
+    storage = ChatAttachmentCloudinaryStorage()
+    name = storage.save('files/report.pdf', ContentFile(b'%PDF', name='report.pdf'))
+    assert fake_cloudinary[-1]['resource_type'] == 'raw'
+    assert storage.url(name) == 'https://res.cloudinary.com/demo/raw/upload/v1/media/files/report_abc123.pdf'
+    legacy = 'media/files/image_2026-01-02_012018997_kvhahe'   # saved by the old storage
+    assert storage.url(legacy) == 'https://res.cloudinary.com/demo/image/upload/v1/' + legacy
+    assert is_image_name(legacy, legacy_extensionless=True) and not is_image_name('notes.pdf', True)
+
+
+# ---------- Editing and deleting messages ----------
+
+def test_only_author_can_edit_or_delete(client, alice, bob):
+    pub, _ = ChatGroup.objects.get_or_create(group_name='public')
+    msg = GroupMessage.objects.create(group=pub, author=alice, body='original')
+    login(client, bob)
+    assert client.post(reverse('message-edit', args=[msg.id]), {'body': 'hacked'}).status_code == 404
+    assert client.post(reverse('message-delete', args=[msg.id])).status_code == 404
+    login(client, alice)
+    assert client.get(reverse('message-edit', args=[msg.id])).status_code == 200
+    assert client.post(reverse('message-edit', args=[msg.id]), {'body': '   '}).status_code == 400
+    assert client.post(reverse('message-edit', args=[msg.id]), {'body': 'fixed typo'}).status_code == 204
+    msg.refresh_from_db()
+    assert msg.body == 'fixed typo' and msg.edited is not None
+    assert client.get(reverse('message-edit', args=[msg.id])).status_code == 200
+    assert client.post(reverse('message-delete', args=[msg.id])).status_code == 204
+    assert not GroupMessage.objects.filter(pk=msg.id).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_edit_and_delete_reach_other_tabs(client, alice, bob):
+    pub, _ = ChatGroup.objects.get_or_create(group_name='public')
+    msg = GroupMessage.objects.create(group=pub, author=alice, body='hello')
+    b_headers = session_headers(client.__class__(), bob)
+    login(client, alice)
+
+    async def scenario():
+        from asgiref.sync import sync_to_async
+        b = WebsocketCommunicator(application, '/ws/chatroom/public', headers=b_headers)
+        await b.connect()
+        while not await b.receive_nothing(timeout=0.3):
+            await b.receive_from()
+        await sync_to_async(client.post)(reverse('message-edit', args=[msg.id]), {'body': 'hello, edited'})
+        edited = await b.receive_from(timeout=3)
+        await sync_to_async(client.post)(reverse('message-delete', args=[msg.id]))
+        deleted = await b.receive_from(timeout=3)
+        await b.disconnect()
+        return edited, deleted
+
+    edited, deleted = async_to_sync(scenario)()
+    assert f'id="message-{msg.id}"' in edited and 'hello, edited' in edited and 'hx-swap-oob="outerHTML"' in edited
+    assert '/edit/' not in edited and '/delete/' not in edited  # bob is not the author
+    assert deleted == f'<li id="message-{msg.id}" hx-swap-oob="delete"></li>'

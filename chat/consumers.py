@@ -80,6 +80,19 @@ class ChatroomConsumer(WebsocketConsumer):
         })
         self.send(text_data=html)
 
+    def message_updated(self, event):
+        message = GroupMessage.objects.select_related('author__profile').filter(id=event['message_id']).first()
+        if message is None:
+            return
+        # Re-rendered for *this* tab's user (alignment and Edit/Delete links
+        # depend on who is looking), swapped in place by id.
+        self.send(text_data=render_to_string("chat/chat_message.html", {
+            'message': message, 'user': self.user, 'chat_group': self.chatroom, 'oob': True,
+        }))
+
+    def message_deleted(self, event):
+        self.send(text_data=f'<li id="message-{int(event["message_id"])}" hx-swap-oob="delete"></li>')
+
     def update_online_count(self):
         online_count = self.chatroom.users_online.count() - 1
         async_to_sync(self.channel_layer.group_send)(

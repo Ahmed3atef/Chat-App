@@ -10,5 +10,7 @@ urlpatterns = [
     path('chat/delete/<chatroom_name>', views.ChatroomDelete.as_view(), name="chatroom-delete"),
     path('chat/leave/<chatroom_name>', views.ChatroomLeave.as_view(), name="chatroom-leave"),
     path('chat/fileupload/<chatroom_name>', views.ChatFileUpload.as_view(), name="chat-file-upload"),
+    path('chat/message/<int:message_id>/edit/', views.MessageEdit.as_view(), name="message-edit"),
+    path('chat/message/<int:message_id>/delete/', views.MessageDelete.as_view(), name="message-delete"),
     # path('send-emails/', views.send_emails, name='send_emails'),
-]
+]

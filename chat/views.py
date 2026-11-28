@@ -7,10 +7,12 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django.db.models import Count
 from django.http import Http404, HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views import View
 
 from .forms import ChatRoomEditForm, ChatmessageCreateForm, NewGroupForm
 from .models import ChatGroup, GroupMessage
+from .consumers import MAX_MESSAGE_LENGTH
 from .permissions import can_access
 
 
@@ -168,3 +170,52 @@ class ChatFileUpload(LoginRequiredMixin, View):
             chat_group.group_name, {'type': 'message_handler', 'message_id': message.id}
         )
         return HttpResponse()
+
+
+def broadcast(group_name, event):
+    """Send an event to every open tab in the room (Redis channel layer)."""
+    async_to_sync(get_channel_layer().group_send)(group_name, event)
+
+
+def own_message(request, message_id):
+    """The current user's own message, in a room they can still access."""
+    message = get_object_or_404(GroupMessage.objects.select_related('group'), pk=message_id)
+    if message.author_id != request.user.pk or not can_access(request.user, message.group):
+        raise Http404()
+    return message
+
+
+class MessageEdit(LoginRequiredMixin, View):
+    """Inline editing of your own text messages (htmx). The new text reaches
+    every open tab through the channel layer, including the editor's."""
+
+    def get(self, request, message_id):
+        message = own_message(request, message_id)
+        if not message.body:
+            raise Http404()  # files can only be deleted
+        template = 'chat/partials/message_content.html' if request.GET.get('cancel') else 'chat/partials/message_edit_form.html'
+        return render(request, template, {'message': message, 'user': request.user})
+
+    def post(self, request, message_id):
+        message = own_message(request, message_id)
+        if not message.body:
+            raise Http404()
+        body = (request.POST.get('body') or '').strip()[:MAX_MESSAGE_LENGTH]
+        if not body:
+            return HttpResponseBadRequest('A message cannot be empty')
+        if body != message.body:
+            message.body = body
+            message.edited = timezone.now()
+            message.save(update_fields=['body', 'edited'])
+        broadcast(message.group.group_name, {'type': 'message_updated', 'message_id': message.id})
+        return HttpResponse(status=204)
+
+
+class MessageDelete(LoginRequiredMixin, View):
+    def post(self, request, message_id):
+        message = own_message(request, message_id)
+        group_name = message.group.group_name
+        message_id = message.id
+        message.delete()  # django-cleanup also removes an attached file
+        broadcast(group_name, {'type': 'message_deleted', 'message_id': message_id})
+        return HttpResponse(status=204)

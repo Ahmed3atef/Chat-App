@@ -37,8 +37,9 @@ class GroupMessage(models.Model):
     group = models.ForeignKey(ChatGroup, related_name="chat_messages", on_delete=models.CASCADE)
     author = models.ForeignKey(User, on_delete=models.CASCADE)
     body = models.CharField(max_length=300, blank=True, null=True)
-    file = models.FileField(upload_to='files/', storage=chat_file_storage, blank=True, null=True)
+    file = models.FileField(upload_to='files/', storage=chat_file_storage, max_length=255, blank=True, null=True)
     created = models.DateTimeField(auto_now_add=True)
+    edited = models.DateTimeField(null=True, blank=True)
     
     @property
     def filename(self):
@@ -62,4 +63,6 @@ class GroupMessage(models.Model):
         # Decide by file name. Opening the file (as before) downloaded every
         # attachment from Cloudinary on each page render.
         from .storage import is_image_name
-        return bool(self.file) and is_image_name(self.file.name)
+        # On Cloudinary, images saved by the old storage have no extension.
+        legacy = settings.STORAGES['default']['BACKEND'].startswith('cloudinary_storage.')
+        return bool(self.file) and is_image_name(self.file.name, legacy_extensionless=legacy)
