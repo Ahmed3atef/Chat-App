@@ -64,6 +64,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # Friendly auto-refreshing page while the database or Redis wakes up.
+    'core.middleware.ServiceWakeupMiddleware',
 ]
 
 ROOT_URLCONF = 'mainProject.urls'
@@ -144,9 +146,16 @@ AUTHENTICATION_BACKENDS = [
 
 LOGIN_REDIRECT_URL = "/"
 
-ACCOUNT_AUTHENTICATION_METHOD = 'email'
-ACCOUNT_USERNAME_REQUIRED = True
+# Log in with email (allauth 65 setting names; the old
+# ACCOUNT_AUTHENTICATION_METHOD / ACCOUNT_USERNAME_REQUIRED are deprecated).
+ACCOUNT_LOGIN_METHODS = {'email'}
 ACCOUNT_SIGNUP_FIELDS = ['email*', 'username*', 'password1*', 'password2*']
+# Sending email must never turn a signup/login into a 500 (see core.adapters).
+ACCOUNT_ADAPTER = 'core.adapters.AccountAdapter'
+
+# Chat file uploads
+CHAT_MAX_UPLOAD_MB = 10
+DATA_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
 
 # Whitenoise configrations
 

@@ -1,3 +1,182 @@
-from django.test import TestCase
+import json
 
-# Create your tests here.
+import pytest
+from asgiref.sync import async_to_sync
+from channels.testing import WebsocketCommunicator
+from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.urls import reverse
+
+from chat.models import ChatGroup, GroupMessage
+from mainProject.asgi import application
+
+User = get_user_model()
+
+
+@pytest.fixture
+def alice(db):
+    return User.objects.create_user('alice', 'alice@example.com', 'pass-12345!')
+
+
+@pytest.fixture
+def bob(db):
+    return User.objects.create_user('bob', 'bob@example.com', 'pass-12345!')
+
+
+@pytest.fixture
+def mallory(db):
+    return User.objects.create_user('mallory', 'mallory@example.com', 'pass-12345!')
+
+
+def login(client, user):
+    client.force_login(user)
+    return client
+
+
+def test_home_creates_public_chat(client, alice):
+    ChatGroup.objects.filter(group_name='public').delete()
+    resp = login(client, alice).get(reverse('home'))
+    assert resp.status_code == 200
+    assert ChatGroup.objects.filter(group_name='public').exists()
+
+
+def test_login_with_email_works(client, alice):
+    resp = client.post(reverse('account_login'), {'login': 'alice@example.com', 'password': 'pass-12345!'})
+    assert resp.status_code == 302
+    assert client.get(reverse('home')).status_code == 200
+
+
+def test_signup_survives_broken_email(client, settings, monkeypatch, db):
+    def boom(*args, **kwargs):
+        raise ConnectionRefusedError('smtp down')
+    monkeypatch.setattr('django.core.mail.message.EmailMessage.send', boom)
+    resp = client.post(reverse('account_signup'), {
+        'email': 'new@example.com', 'username': 'newbie',
+        'password1': 'A-strong-pass-77', 'password2': 'A-strong-pass-77'})
+    assert resp.status_code == 302
+    assert User.objects.filter(username='newbie').exists()
+
+
+def test_private_chat_reused_not_duplicated(client, alice, bob, mallory):
+    login(client, alice)
+    # alice already has a private chat with mallory: must not create extra rooms for bob
+    room = ChatGroup.objects.create(is_private=True)
+    room.members.add(alice, mallory)
+    first = client.get(reverse('start-chat', args=['bob']))
+    second = client.get(reverse('start-chat', args=['bob']))
+    assert first.url == second.url
+    assert ChatGroup.objects.filter(is_private=True).count() == 2
+    assert client.get(reverse('start-chat', args=['nobody'])).status_code == 404
+
+
+def test_private_chat_hidden_from_others(client, alice, bob, mallory):
+    room = ChatGroup.objects.create(is_private=True)
+    room.members.add(alice, bob)
+    assert login(client, mallory).get(reverse('chatroom', args=[room.group_name])).status_code == 404
+
+
+def test_only_admin_can_delete_or_edit(client, alice, mallory):
+    group = ChatGroup.objects.create(groupchat_name='Club', admin=alice)
+    group.members.add(alice, mallory)
+    login(client, mallory)
+    assert client.post(reverse('chatroom-delete', args=[group.group_name])).status_code == 404
+    assert client.post(reverse('edit-chatroom', args=[group.group_name]),
+                       {'groupchat_name': 'Hacked'}).status_code == 404
+    group.refresh_from_db()
+    assert group.groupchat_name == 'Club'
+    login(client, alice)
+    assert client.post(reverse('chatroom-delete', args=[group.group_name])).status_code == 302
+    assert not ChatGroup.objects.filter(pk=group.pk).exists()
+
+
+def test_upload_requires_membership_and_size(client, settings, alice, bob, mallory):
+    room = ChatGroup.objects.create(is_private=True)
+    room.members.add(alice, bob)
+    url = reverse('chat-file-upload', args=[room.group_name])
+    f = lambda: SimpleUploadedFile('notes.pdf', b'%PDF-1.4 test', content_type='application/pdf')  # noqa: E731
+    assert login(client, mallory).post(url, {'file': f()}, HTTP_HX_REQUEST='true').status_code == 404
+    assert login(client, alice).post(url, {'file': f()}, HTTP_HX_REQUEST='true').status_code == 200
+    msg = GroupMessage.objects.get(group=room)
+    assert msg.filename.startswith('notes') and not msg.is_image
+    settings.CHAT_MAX_UPLOAD_MB = 0
+    assert client.post(url, {'file': f()}, HTTP_HX_REQUEST='true').status_code == 400
+
+
+def test_health_endpoints(client, db):
+    assert client.get('/healthz/').json() == {'app': 'up'}
+    assert client.get('/readyz/').json()['redis'] == 'up'
+
+
+# ---------- WebSockets (through the real Redis channel layer) ----------
+
+def session_headers(client, user):
+    client.force_login(user)
+    cookie = client.cookies['sessionid'].value
+    return [(b'cookie', f'sessionid={cookie}'.encode()), (b'origin', b'http://localhost')]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_websocket_message_reaches_other_member(client, alice, bob):
+    room = ChatGroup.objects.create(is_private=True)
+    room.members.add(alice, bob)
+    a_headers = session_headers(client, alice)
+    b_headers = session_headers(client.__class__(), bob)
+
+    async def scenario():
+        path = f'/ws/chatroom/{room.group_name}'
+        a = WebsocketCommunicator(application, path, headers=a_headers)
+        b = WebsocketCommunicator(application, path, headers=b_headers)
+        assert (await a.connect())[0] and (await b.connect())[0]
+        # drain online-count updates
+        while not await a.receive_nothing(timeout=0.3):
+            await a.receive_from()
+        while not await b.receive_nothing(timeout=0.3):
+            await b.receive_from()
+        await a.send_to(text_data=json.dumps({'body': '  hello bob  '}))
+        html = await b.receive_from(timeout=3)
+        await a.disconnect()
+        await b.disconnect()
+        return html
+
+    html = async_to_sync(scenario)()
+    assert 'hello bob' in html
+    assert GroupMessage.objects.get(group=room).body == 'hello bob'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_websocket_rejects_outsiders_and_anonymous(client, alice, bob, mallory):
+    room = ChatGroup.objects.create(is_private=True)
+    room.members.add(alice, bob)
+    m_headers = session_headers(client, mallory)
+
+    async def scenario():
+        path = f'/ws/chatroom/{room.group_name}'
+        outsider = WebsocketCommunicator(application, path, headers=m_headers)
+        anon = WebsocketCommunicator(application, path, headers=[(b'origin', b'http://localhost')])
+        evil_origin = WebsocketCommunicator(application, path, headers=[(b'origin', b'https://evil.example')])
+        return [(await c.connect())[0] for c in (outsider, anon, evil_origin)]
+
+    assert async_to_sync(scenario)() == [False, False, False]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_online_status_is_rendered_per_user(client, alice, bob, mallory):
+    private = ChatGroup.objects.create(is_private=True)
+    private.members.add(alice, bob)
+    a_headers = session_headers(client, alice)
+    m_headers = session_headers(client.__class__(), mallory)
+
+    async def scenario():
+        a = WebsocketCommunicator(application, '/ws/online-status/', headers=a_headers)
+        m = WebsocketCommunicator(application, '/ws/online-status/', headers=m_headers)
+        await a.connect()
+        await m.connect()
+        a_html = await a.receive_from(timeout=3)
+        m_html = await m.receive_from(timeout=3)
+        await a.disconnect()
+        await m.disconnect()
+        return a_html, m_html
+
+    a_html, m_html = async_to_sync(scenario)()
+    assert private.group_name in a_html       # alice sees her private chat
+    assert private.group_name not in m_html   # mallory must not

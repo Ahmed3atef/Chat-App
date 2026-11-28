@@ -1,7 +1,14 @@
 from .common import *
 import os
+import re
+
+import dj_database_url
 
 DEBUG = os.environ.get('DEBUG', 'False') == 'True'
+
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    raise RuntimeError('SECRET_KEY environment variable is required in production')
 
 # Cloudinary configuration
 CLOUDINARY_STORAGE = {
@@ -23,7 +30,7 @@ DEFAULT_FILE_STORAGE = 'cloudinary_storage.storage.MediaCloudinaryStorage'
 STATICFILES_STORAGE = 'django.contrib.staticfiles.storage.StaticFilesStorage'
 
 
-ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", ".koyeb.app"]
 
 # Automatically add Koyeb's public domain if present
 koyeb_domain = os.environ.get("KOYEB_PUBLIC_DOMAIN")
@@ -40,12 +47,18 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 
 # Security settings
-# Toggle these to False in your .env for local testing of this file
-USE_HTTPS = os.environ.get('USE_HTTPS', 'False') == 'True'
+# Koyeb serves the app over HTTPS and forwards plain HTTP to the container,
+# telling us the original scheme in X-Forwarded-Proto. Without trusting that
+# header, SECURE_SSL_REDIRECT would redirect forever.
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+# Set USE_HTTPS=False only to run these settings locally over plain HTTP.
+USE_HTTPS = os.environ.get('USE_HTTPS', 'True') == 'True'
 
 CSRF_COOKIE_SECURE = USE_HTTPS
 SESSION_COOKIE_SECURE = USE_HTTPS
 SECURE_SSL_REDIRECT = USE_HTTPS
+# Health checks come from inside Koyeb over plain HTTP.
+SECURE_REDIRECT_EXEMPT = [r'^healthz/$']
 
 # Only enable HSTS if we are actually using HTTPS
 if USE_HTTPS:
@@ -58,37 +71,60 @@ else:
     SECURE_HSTS_PRELOAD = False
 
 # Database
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.environ.get('DB_NAME'),
-        'USER': os.environ.get('DB_USER'),
-        'PASSWORD': os.environ.get('DB_PASSWORD'),
-        'HOST': os.environ.get('DB_HOST'),
-        'PORT': os.environ.get('DB_PORT', '5432'),
-        'CONN_MAX_AGE': 600,
-        'CONN_HEALTH_CHECKS': True,
-        'OPTIONS': {'sslmode': 'require'},
+# CONN_MAX_AGE=0: under ASGI (daphne) each request runs in its own thread, so
+# persistent connections pile up instead of being reused.
+# connect_timeout keeps requests short while Koyeb's sleeping database wakes
+# up; the "waking up" page is shown meanwhile (see core.middleware).
+DB_CONNECT_TIMEOUT = int(os.environ.get('DB_CONNECT_TIMEOUT', '5'))
+if os.environ.get('DATABASE_URL'):
+    DATABASES = {'default': dj_database_url.parse(
+        os.environ['DATABASE_URL'], conn_max_age=0, conn_health_checks=True)}
+    DATABASES['default'].setdefault('OPTIONS', {})['connect_timeout'] = DB_CONNECT_TIMEOUT
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': os.environ.get('DB_NAME'),
+            'USER': os.environ.get('DB_USER'),
+            'PASSWORD': os.environ.get('DB_PASSWORD'),
+            'HOST': os.environ.get('DB_HOST'),
+            'PORT': os.environ.get('DB_PORT', '5432'),
+            'CONN_MAX_AGE': 0,
+            'CONN_HEALTH_CHECKS': True,
+            'OPTIONS': {
+                'sslmode': os.environ.get('DB_SSLMODE', 'require'),
+                'connect_timeout': DB_CONNECT_TIMEOUT,
+            },
+        }
     }
-}
 
-import re
-redis_url = os.environ.get('REDIS_URL')
-if redis_url and "redis-cli" in redis_url:
-    match = re.search(r'redis(s)?://\S+', redis_url)
+# Redis
+# By default Redis runs *inside the app container* (started by entrypoint.sh
+# next to daphne), so the app needs no external Redis service. Set REDIS_URL
+# to use an external Redis instead (e.g. when running several instances).
+redis_url = os.environ.get('REDIS_URL') or 'redis://127.0.0.1:6379'
+if "redis-cli" in redis_url:
+    # Accept a pasted "redis-cli -u redis://..." command.
+    match = re.search(r'rediss?://\S+', redis_url)
     if match:
         redis_url = match.group(0)
+redis_url = redis_url.rstrip('/')
 
-if not redis_url:
-    redis_url = 'redis://localhost:6379'
+
+def redis_db(db):
+    """Same server, separate logical database (only for URLs without one)."""
+    return f"{redis_url}/{db}" if re.fullmatch(r'rediss?://[^/]+', redis_url) else redis_url
+
 
 CACHES = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
-        "LOCATION": redis_url,
+        "LOCATION": redis_db(1),
         "TIMEOUT": 600,
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "SOCKET_CONNECT_TIMEOUT": 3,
+            "SOCKET_TIMEOUT": 3,
         }
     }
 }
@@ -97,7 +133,7 @@ CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [redis_url],
+            "hosts": [redis_db(0)],
         },
     },
 }
@@ -132,8 +168,11 @@ LOGGING = {
     'loggers': {
         'django': {
             'handlers': ['console'],
-            'level': 'INFO',  # <--- Change this from WARNING to INFO
+            'level': 'INFO',
             'propagate': True,
         },
+        'chat': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'core': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'users': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
     },
 }

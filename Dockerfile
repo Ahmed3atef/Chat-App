@@ -1,34 +1,29 @@
-# Use an official Python runtime as a parent image
 FROM python:3.12-slim
 
-# Set environment variables
-ENV PYTHONDONTWRITEBYTECODE 1
-ENV PYTHONUNBUFFERED 1
-ENV DJANGO_SETTINGS_MODULE mainProject.settings.pro
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DJANGO_SETTINGS_MODULE=mainProject.settings.pro
 
-# Set work directory
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    libpq-dev \
-    gcc \
-    netcat-openbsd \
+# redis-server runs inside this container next to the app (see entrypoint.sh):
+# Koyeb's free plan has a single instance, and free hosted Redis services
+# delete idle databases. libpq for psycopg2.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    redis-server \
     && rm -rf /var/lib/apt/lists/*
 
-# Install dependencies
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy project
 COPY . /app/
 
-# Collect static files (moved to runtime to handle volume mounts)
-# RUN python manage.py collectstatic --noinput
+# Static files are collected at build time, not on every (cold) start.
+RUN SECRET_KEY=build-only-not-secret python manage.py collectstatic --noinput \
+    && chmod +x /app/entrypoint.sh
 
-# Expose port
 EXPOSE 8000
 
-# Start server using Daphne for ASGI support (WebSockets)
-# We run collectstatic before starting the server to ensure static files are present
-CMD ["sh", "-c", "python manage.py collectstatic --noinput && daphne -b 0.0.0.0 -p 8000 mainProject.asgi:application"]
+# Starts Redis, runs migrations (waiting for the database), then daphne.
+CMD ["/app/entrypoint.sh"]

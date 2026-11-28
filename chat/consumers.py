@@ -1,186 +1,143 @@
-# [file name]: consumers.py
-from chat.models import ChatGroup, GroupMessage
-from asgiref.sync import async_to_sync
-from django.contrib.auth import get_user_model
-from django.shortcuts import get_object_or_404
-from django.template.loader import render_to_string
-from channels.generic.websocket import WebsocketConsumer
+"""WebSocket consumers. Messages between browser tabs travel through the
+Redis channel layer (channels_redis): a consumer publishes to a group named
+after the chat room, and every consumer subscribed to that group (in any
+process) receives the event and pushes rendered HTML to its browser (htmx ws).
+"""
 import json
+import logging
 
+from asgiref.sync import async_to_sync
+from channels.generic.websocket import WebsocketConsumer
+from django.contrib.auth import get_user_model
+from django.template.loader import render_to_string
+
+from chat.models import ChatGroup, GroupMessage
+
+from .permissions import can_access
+
+logger = logging.getLogger(__name__)
+
+MAX_MESSAGE_LENGTH = 300
+ONLINE_STATUS_GROUP = 'global-online-status'
+
+
+def broadcast_online_status_changed():
+    """Tell every connected tab to re-render *its own* online status/chat list."""
+    from channels.layers import get_channel_layer
+    async_to_sync(get_channel_layer().group_send)(ONLINE_STATUS_GROUP, {'type': 'online_status_changed'})
 
 
 class ChatroomConsumer(WebsocketConsumer):
     def connect(self):
         self.user = self.scope['user']
         self.chatroom_name = self.scope['url_route']['kwargs']['chatroom_name']
-        self.chatroom = get_object_or_404(
-            ChatGroup, group_name=self.chatroom_name)
+        self.chatroom = ChatGroup.objects.filter(group_name=self.chatroom_name).first()
+
+        # Anonymous users and non-members of private/group chats are refused.
+        if self.chatroom is None or not can_access(self.user, self.chatroom):
+            self.close(code=4403)
+            return
 
         self.accept()
+        async_to_sync(self.channel_layer.group_add)(self.chatroom_name, self.channel_name)
 
-        async_to_sync(self.channel_layer.group_add)(
-            self.chatroom_name, self.channel_name
-        )
-
-        # add and update online users
-        if self.user not in self.chatroom.users_online.all():
+        if not self.chatroom.users_online.filter(pk=self.user.pk).exists():
             self.chatroom.users_online.add(self.user)
             self.update_online_count()
+            broadcast_online_status_changed()
 
     def disconnect(self, close_code):
-        async_to_sync(self.channel_layer.group_discard)(
-            self.chatroom_name, self.channel_name
-        )
-
-        # remove and update online users
-        if self.user in self.chatroom.users_online.all():
+        if getattr(self, 'chatroom', None) is None or not self.user.is_authenticated:
+            return
+        async_to_sync(self.channel_layer.group_discard)(self.chatroom_name, self.channel_name)
+        if self.chatroom.users_online.filter(pk=self.user.pk).exists():
             self.chatroom.users_online.remove(self.user)
             self.update_online_count()
+            broadcast_online_status_changed()
 
-    def receive(self, text_data):
-        text_data_json = json.loads(text_data)
-        body = text_data_json['body']
-        message = GroupMessage.objects.create(
-            body=body,
-            author=self.user,
-            group=self.chatroom
-        )
-        event = {
-            'type': 'message_handler',
-            'message_id': message.id,
-        }
+    def receive(self, text_data=None, bytes_data=None):
+        try:
+            body = (json.loads(text_data or '{}').get('body') or '').strip()
+        except (ValueError, AttributeError):
+            return
+        if not body:
+            return
+        body = body[:MAX_MESSAGE_LENGTH]
+
+        message = GroupMessage.objects.create(body=body, author=self.user, group=self.chatroom)
         async_to_sync(self.channel_layer.group_send)(
-            self.chatroom_name, event
+            self.chatroom_name, {'type': 'message_handler', 'message_id': message.id}
         )
 
     def message_handler(self, event):
-        message_id = event['message_id']
-        message = GroupMessage.objects.get(id=message_id)
-        context = {
+        message = GroupMessage.objects.select_related('author__profile').filter(id=event['message_id']).first()
+        if message is None:  # deleted in the meantime
+            return
+        html = render_to_string("chat/partials/chat_message_p.html", {
             'message': message,
             'user': self.user,
             'chat_group': self.chatroom,
-        }
-        html = render_to_string(
-            "chat/partials/chat_message_p.html", context=context)
-
+        })
         self.send(text_data=html)
 
     def update_online_count(self):
         online_count = self.chatroom.users_online.count() - 1
-
-        event = {
-            'type': 'online_count_handler',
-            'online_count': online_count
-        }
-
         async_to_sync(self.channel_layer.group_send)(
-            self.chatroom_name, event
+            self.chatroom_name, {'type': 'online_count_handler', 'online_count': online_count}
         )
 
     def online_count_handler(self, event):
-        online_count = event['online_count']
         User = get_user_model()
-
-        chat_messages = ChatGroup.objects.get(
-            group_name=self.chatroom_name).chat_messages.all()[:30]
-        author_ids = set([message.author.id for message in chat_messages])
-        users = User.objects.filter(id__in=author_ids)
-
-        context = {
-            'online_count': online_count,
+        author_ids = (self.chatroom.chat_messages.values_list('author_id', flat=True)[:30])
+        users = User.objects.filter(id__in=list(author_ids))
+        html = render_to_string("chat/partials/online_count.html", {
+            'online_count': event['online_count'],
             'chat_group': self.chatroom,
-            'users': users
-        }
-        html = render_to_string("chat/partials/online_count.html", context)
+            'users': users,
+        })
         self.send(text_data=html)
 
 
 class OnlineStatusConsumer(WebsocketConsumer):
+    """Header widgets: how many people are online, and the user's chat list
+    with green dots. Each connection renders the HTML for its *own* user."""
+
     def connect(self):
         self.user = self.scope['user']
-        self.group_name = 'online-status'
-
-        # Instead of trying to get a ChatGroup, we'll use a simple dictionary
-        # or create a separate model for tracking online status if needed
-        # For now, we'll just use the channel layer without a ChatGroup
-        self.channel_group_name = 'global-online-status'
-
-        async_to_sync(self.channel_layer.group_add)(
-            self.channel_group_name, self.channel_name
-        )
-
+        if not self.user.is_authenticated:
+            self.close(code=4401)
+            return
+        async_to_sync(self.channel_layer.group_add)(ONLINE_STATUS_GROUP, self.channel_name)
         self.accept()
-        self.update_online_status()
+        self.send_status()
 
     def disconnect(self, close_code):
-        async_to_sync(self.channel_layer.group_discard)(
-            self.channel_group_name, self.channel_name
-        )
-        self.update_online_status()
+        if self.user.is_authenticated:
+            async_to_sync(self.channel_layer.group_discard)(ONLINE_STATUS_GROUP, self.channel_name)
 
-    def receive(self, text_data):
-        # This consumer doesn't need to receive messages
-        pass
+    def receive(self, text_data=None, bytes_data=None):
+        pass  # this socket only pushes updates
 
+    def online_status_changed(self, event):
+        self.send_status()
 
-    def update_online_status(self):
-        # Get all chat groups where the user is a member
+    def send_status(self):
         User = get_user_model()
+        online_users = (User.objects.filter(online_in_groups__isnull=False)
+                        .exclude(pk=self.user.pk).distinct())
 
-        # Get online users from all chat groups
-        all_online_users = set()
-        for chat_group in ChatGroup.objects.all():
-            all_online_users.update(chat_group.users_online.all())
-
-        online_users = User.objects.filter(
-            id__in=[user.id for user in all_online_users])
-
-        # Get the user's chat groups
-        my_chats = self.user.chat_groups.all()
-
-        # Check which chats have other users online
         public_chat = ChatGroup.objects.filter(group_name='public').first()
-        public_chat_users = []
-        if public_chat:
-            public_chat_users = public_chat.users_online.exclude(
-                id=self.user.id)
+        public_chat_users = public_chat.users_online.exclude(pk=self.user.pk) if public_chat else []
 
-        private_chats_with_users = []
-        group_chats_with_users = []
+        # Green dot on "Chats": someone other than me is online in one of my chats.
+        others = User.objects.exclude(pk=self.user.pk)
+        online_in_chats = bool(public_chat_users) or ChatGroup.objects.filter(
+            members=self.user, users_online__in=others).exists()
 
-        for chat in my_chats:
-            online_in_chat = chat.users_online.exclude(id=self.user.id)
-            if online_in_chat.exists():
-                if chat.is_private:
-                    private_chats_with_users.append(chat)
-                elif chat.groupchat_name:
-                    group_chats_with_users.append(chat)
-
-        online_in_chats = bool(
-            public_chat_users or private_chats_with_users or group_chats_with_users)
-
-        context = {
-            'online_users': online_users.exclude(id=self.user.id),
+        html = render_to_string("chat/partials/online_status.html", {
+            'online_users': online_users,
             'online_in_chats': online_in_chats,
             'public_chat_users': public_chat_users,
-            'user': self.user
-        }
-
-        html = render_to_string(
-            "chat/partials/online_status.html", context=context)
-
-        # Send to all connected clients
-        async_to_sync(self.channel_layer.group_send)(
-            self.channel_group_name,
-            {
-                'type': 'send_online_status',
-                'html': html
-            }
-        )
-
-    def send_online_status(self, event):
-        # Send the rendered HTML to the client
-        self.send(text_data=event['html'])
-
-
+            'user': self.user,
+        })
+        self.send(text_data=html)

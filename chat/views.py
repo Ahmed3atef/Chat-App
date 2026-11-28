@@ -1,93 +1,81 @@
-from django.http import Http404, HttpResponse
-from django.shortcuts import get_object_or_404, redirect, render
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from django.conf import settings
+from django.contrib import messages
 from django.contrib.auth import get_user_model
-from django.views import View
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.db.models import Count
+from django.http import Http404, HttpResponse, HttpResponseBadRequest
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views import View
+
 from .forms import ChatRoomEditForm, ChatmessageCreateForm, NewGroupForm
 from .models import ChatGroup, GroupMessage
-from django.contrib import messages
-from channels.layers import get_channel_layer
-from asgiref.sync import async_to_sync
-# from .tasks import notify_customers
+from .permissions import can_access
 
 
-class ChatView(LoginRequiredMixin,View):
+class ChatView(LoginRequiredMixin, View):
+    """Shows a chat room. New messages are sent over the WebSocket
+    (see consumers.ChatroomConsumer), not posted to this view."""
+
     def get(self, request, chatroom_name='public'):
-        self.chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
-        chat_messages = self.chat_group.chat_messages.prefetch_related( # type: ignore
-            "author__profile")[:30]
-        form = ChatmessageCreateForm()
+        if chatroom_name == 'public':
+            chat_group, _ = ChatGroup.objects.get_or_create(group_name='public')
+        else:
+            chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
+
         other_user = None
-        if self.chat_group.is_private:
-            if request.user not in self.chat_group.members.all():
+        if chat_group.is_private:
+            if not chat_group.members.filter(pk=request.user.pk).exists():
                 raise Http404
-            for member in self.chat_group.members.all():
-                if member != request.user:
-                    other_user = member
-                    break
-        
-        if self.chat_group.groupchat_name:
-             if request.user not in self.chat_group.members.all():
-                if request.user.emailaddress_set.filter(verified=True).exists():
-                    self.chat_group.members.add(request.user)
-                else:
-                    messages.warning(request, 'You need to verify your email to join the chat!')
-                    return redirect('profile-settings')
+            other_user = chat_group.members.exclude(pk=request.user.pk).first()
+
+        if chat_group.groupchat_name and not chat_group.members.filter(pk=request.user.pk).exists():
+            if request.user.emailaddress_set.filter(verified=True).exists():
+                chat_group.members.add(request.user)
+            else:
+                messages.warning(request, 'You need to verify your email to join the chat!')
+                return redirect('profile-settings')
+
+        chat_messages = chat_group.chat_messages.select_related('author__profile')[:30]
         context = {
             "chat_messages": chat_messages,
-            "form": form,
+            "form": ChatmessageCreateForm(),
             "other_user": other_user,
-            "chatroom_name": chatroom_name,
-            "chat_group": self.chat_group,
+            "chatroom_name": chat_group.group_name,
+            "chat_group": chat_group,
         }
         return render(request, 'chat/chat.html', context)
 
-    def post(self, request):
-        form = ChatmessageCreateForm(request.POST)
-        if form.is_valid():
-            message = form.save(commit=False)
-            message.author = request.user
-            message.group = self.chat_group
-            message.save()
-            context = {
-                "message": message,
-                "user": request.user,
-            }
-            return render(request, 'chat/partials/chat_message_p.html', context)
 
-class GetOrCreateChatroom(LoginRequiredMixin,View):
-    
+class GetOrCreateChatroom(LoginRequiredMixin, View):
+    """Open the private chat between the current user and <username>."""
+
     def get(self, request, username):
         if request.user.username == username:
             return redirect('home')
-        User = get_user_model()
-        other_user = User.objects.get(username=username)
-        my_chatrooms = request.user.chat_groups.filter(is_private=True)
-        
-        
-        if my_chatrooms.exists():
-            for chatroom in my_chatrooms:
-                if other_user in chatroom.members.all():
-                    chatroom = chatroom
-                    break
-                else:
-                    chatroom = ChatGroup.objects.create(is_private=True)
-                    chatroom.members.add(other_user, request.user)
-        else:
+        other_user = get_object_or_404(get_user_model(), username=username)
+
+        # A private room whose two members are exactly these two users.
+        # Annotate before the member filters: otherwise Count() reuses the
+        # filtered join and sees only one member.
+        chatroom = (
+            ChatGroup.objects.filter(is_private=True)
+            .annotate(n_members=Count('members', distinct=True))
+            .filter(n_members=2, members=request.user)
+            .filter(members=other_user)
+            .first()
+        )
+        if chatroom is None:
             chatroom = ChatGroup.objects.create(is_private=True)
             chatroom.members.add(other_user, request.user)
-        
         return redirect('chatroom', chatroom.group_name)
-    
-    
-class CreateGroupChat(LoginRequiredMixin,View):
-    def get(self,request):
-        form = NewGroupForm()
-        context = {
-            'form':form
-        }
-        return render(request, 'chat/create_groupchat.html', context)
-    
+
+
+class CreateGroupChat(LoginRequiredMixin, View):
+    def get(self, request):
+        return render(request, 'chat/create_groupchat.html', {'form': NewGroupForm()})
+
     def post(self, request):
         form = NewGroupForm(request.POST)
         if form.is_valid():
@@ -96,63 +84,65 @@ class CreateGroupChat(LoginRequiredMixin,View):
             new_groupchat.save()
             new_groupchat.members.add(request.user)
             return redirect('chatroom', new_groupchat.group_name)
-        else:
-            context = {
-                'form': form
-            }
-            return render(request, 'chat/create_groupchat.html', context)
+        return render(request, 'chat/create_groupchat.html', {'form': form})
 
 
-class ChatroomEdit(LoginRequiredMixin, View):
-    def get(self, request, chatroom_name):
+class AdminOnlyMixin:
+    """Only the group's admin may edit or delete it (GET *and* POST)."""
+
+    def get_admin_group(self, request, chatroom_name):
         chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
-        if request.user != chat_group.admin:
+        if chat_group.admin_id is None or request.user.pk != chat_group.admin_id:
             raise Http404()
+        return chat_group
+
+
+class ChatroomEdit(LoginRequiredMixin, AdminOnlyMixin, View):
+    def get(self, request, chatroom_name):
+        chat_group = self.get_admin_group(request, chatroom_name)
         form = ChatRoomEditForm(instance=chat_group)
-        context = {
-                'form': form,
-                'chat_group': chat_group
-            }
-        return render(request, 'chat/chatroom_edit.html', context)
-    
+        return render(request, 'chat/chatroom_edit.html', {'form': form, 'chat_group': chat_group})
+
     def post(self, request, chatroom_name):
-        chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
+        chat_group = self.get_admin_group(request, chatroom_name)
         form = ChatRoomEditForm(request.POST, instance=chat_group)
-        self.User = get_user_model()
-        if form.is_valid():
-            form.save()
+        if not form.is_valid():
+            return render(request, 'chat/chatroom_edit.html', {'form': form, 'chat_group': chat_group})
+        form.save()
+        remove_ids = [i for i in request.POST.getlist('remove_members') if i.isdigit()]
+        # The admin can't remove themselves this way (they'd lose the group).
+        to_remove = chat_group.members.filter(pk__in=remove_ids).exclude(pk=request.user.pk)
+        chat_group.members.remove(*to_remove)
+        return redirect('chatroom', chatroom_name)
 
-            remove_members = request.POST.getlist('remove_members')
-            
-            for member_id in remove_members:
-                member = self.User.objects.get(id=member_id)
-                chat_group.members.remove(member)
 
-            return redirect('chatroom', chatroom_name)
-        
-        
-class ChatroomDelete(LoginRequiredMixin, View):
+class ChatroomDelete(LoginRequiredMixin, AdminOnlyMixin, View):
     def get(self, request, chatroom_name):
-        chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
-        if request.user != chat_group.admin:
-            raise Http404()
-        return render(request, 'chat/chatroom_delete.html', {'chat_group':chat_group})
+        chat_group = self.get_admin_group(request, chatroom_name)
+        return render(request, 'chat/chatroom_delete.html', {'chat_group': chat_group})
+
     def post(self, request, chatroom_name):
-        chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
+        chat_group = self.get_admin_group(request, chatroom_name)
         chat_group.delete()
         messages.success(request, 'Chatroom deleted')
         return redirect('home')
-        
+
 
 class ChatroomLeave(LoginRequiredMixin, View):
-    def get(self, request, chatroom_name):
+    def get_member_group(self, request, chatroom_name):
         chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
-        if request.user not in chat_group.members.all():
+        if not chat_group.members.filter(pk=request.user.pk).exists():
             raise Http404()
+        return chat_group
+
+    def get(self, request, chatroom_name):
+        self.get_member_group(request, chatroom_name)
         return render(request, 'chat/partials/modal_chat_leave.html')
+
     def post(self, request, chatroom_name):
-        chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
+        chat_group = self.get_member_group(request, chatroom_name)
         chat_group.members.remove(request.user)
+        chat_group.users_online.remove(request.user)
         messages.success(request, 'You left the Chat')
         return redirect('home')
 
@@ -160,27 +150,21 @@ class ChatroomLeave(LoginRequiredMixin, View):
 class ChatFileUpload(LoginRequiredMixin, View):
     def post(self, request, chatroom_name):
         chat_group = get_object_or_404(ChatGroup, group_name=chatroom_name)
+        if not can_access(request.user, chat_group):
+            raise Http404()
 
-        if request.htmx and request.FILES:
-            file = request.FILES['file']
-            message = GroupMessage.objects.create(
-                file=file,
-                author=request.user,
-                group=chat_group,
-            )
+        upload = request.FILES.get('file')
+        if not upload:
+            return HttpResponseBadRequest('No file')
+        max_bytes = settings.CHAT_MAX_UPLOAD_MB * 1024 * 1024
+        if upload.size > max_bytes:
+            return HttpResponseBadRequest(f'Files can be at most {settings.CHAT_MAX_UPLOAD_MB} MB')
 
-            # Channel Layer Logic
-            channel_layer = get_channel_layer()
-            event = {
-                'type': 'message_handler',
-                'message_id': message.id,
-            }
-            async_to_sync(channel_layer.group_send)(
-                chatroom_name, event
-            )
+        message = GroupMessage.objects.create(file=upload, author=request.user, group=chat_group)
 
+        # Every open tab in the room (including the sender's) gets the message
+        # through the Redis channel layer.
+        async_to_sync(get_channel_layer().group_send)(
+            chat_group.group_name, {'type': 'message_handler', 'message_id': message.id}
+        )
         return HttpResponse()
-
-# def send_emails(request):
-#     notify_customers.delay('Hello World!')
-#     return redirect("home")
